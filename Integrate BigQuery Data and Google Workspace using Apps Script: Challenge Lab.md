@@ -1,3 +1,7 @@
+<img src=".github/support-banner.png" alt="Support my work: scan the QR code with any UPI app. UPI ID ayush.pandey.12@superyes" width="100%">
+
+**UPI ID:** `ayush.pandey.12@superyes` (Ayush Pandey) · ⭐ **[Star the repository](https://github.com/Ayush7-BIT/Google-Facilitator-Program-Solutions)**, it's free!
+
 ## Task 1 - Apps Script: BigQuery -> Sheet
 1. New tab: **script.google.com** > **New project**. Rename it (any name, e.g. `bq-sheets`).
 2. Delete everything in the editor, paste the **Code.gs sample from the lab page**

@@ -1,3 +1,7 @@
+<img src=".github/support-banner.png" alt="Support my work: scan the QR code with any UPI app. UPI ID ayush.pandey.12@superyes" width="100%">
+
+**UPI ID:** `ayush.pandey.12@superyes` (Ayush Pandey) · ⭐ **[Star the repository](https://github.com/Ayush7-BIT/Google-Facilitator-Program-Solutions)**, it's free!
+
 ```/text
 set +H; base64 -d > gsp313_lab.sh <<'B64'
 IyEvYmluL2Jhc2gKIyBHU1AzMTMgSW1wbGVtZW50IExvYWQgQmFsYW5jaW5nIG9uIENvbXB1dGUg

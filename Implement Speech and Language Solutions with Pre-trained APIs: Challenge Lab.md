@@ -1,3 +1,7 @@
+<img src=".github/support-banner.png" alt="Support my work: scan the QR code with any UPI app. UPI ID ayush.pandey.12@superyes" width="100%">
+
+**UPI ID:** `ayush.pandey.12@superyes` (Ayush Pandey) · ⭐ **[Star the repository](https://github.com/Ayush7-BIT/Google-Facilitator-Program-Solutions)**, it's free!
+
 Check that the prompt shows the project in brackets, like (qwiklabs-gcp-...). If it doesn’t, run gcloud config set project <Project ID from the lab panel>
 
 
