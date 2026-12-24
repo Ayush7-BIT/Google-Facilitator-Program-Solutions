@@ -67,6 +67,8 @@ echo "Running all tasks now - click 'Check my progress' as each task prints DONE
 # ---- continue in the background so a Cloud Shell disconnect does not stop it ----
 if [ -z "$PG_BG" ]; then
   export PG_BG=1 MIG_USER DEST_ID TABLE PITR_DAYS IAM_USER
+  [ -f ~/pgsql_lab.log ] && mv ~/pgsql_lab.log ~/pgsql_lab.old.log   # old errors must not show up again
+  echo "NEW RUN (script version 3) started $(date)" > ~/pgsql_lab.log
   nohup bash "$0" >> ~/pgsql_lab.log 2>&1 < /dev/null &
   echo $! > "$STATE/pid"
   echo "Started in the background. Ctrl+C only stops WATCHING."
@@ -262,45 +264,94 @@ echo ">>> Task 3 DONE - click 'Check my progress' for 'Secure a Cloud SQL table 
 done_ iam; fi
 
 # ===================== TASK 4: PITR =====================
-if step pitr_insert; then
-echo; echo "=== Task 4: point-in-time recovery ($PITR_DAYS days) and clone ==="
-gcloud sql instances patch "$DEST_ID" --backup-start-time=00:00 --enable-point-in-time-recovery \
-  --retained-transaction-log-days="$PITR_DAYS" --quiet || die "could not enable PITR"
-echo "   waiting 2 min so the transaction log has a recovery window..."; sleep 120
-TIME_STAMP=$(date -u --rfc-3339=ns | sed -r 's/ /T/; s/\.([0-9]{3}).*/\.\1Z/')
-echo "$TIME_STAMP" > "$STATE/timestamp"
-echo "   recorded timestamp: $TIME_STAMP"; sleep 30
-cat > ~/vm_insert.sh <<VMEOF
-PGPASSWORD='$SQL_PW' psql -h $PUB_IP -U postgres -d orders -c "INSERT INTO distribution_centers VALUES(-80.1918,25.7617,'Miami FL',11);" -c "SELECT * FROM distribution_centers ORDER BY id DESC LIMIT 3;"
-VMEOF
-on_vm ~/vm_insert.sh || echo "   (insert failed - see error above)"
-sleep 30
-done_ pitr_insert; fi
-TIME_STAMP=$(cat "$STATE/timestamp" 2>/dev/null)
 C=postgres-orders-pitr
-if step pitr_clone; then
-if gcloud sql instances describe $C >/dev/null 2>&1; then echo "   $C already exists"
-else
-  for i in 1 2 3 4 5; do
-    gcloud sql instances clone "$DEST_ID" $C --point-in-time "$TIME_STAMP" --async \
-      >/dev/null 2>&1 && { echo "   clone $C started"; break; }
-    gcloud sql instances describe $C >/dev/null 2>&1 && break
-    echo "   clone not possible yet (recovery window still forming) - retry $i/5 in 60s"; sleep 60
-  done
-fi
-echo "   waiting for $C to be ready (5-10 min)..."
-for i in $(seq 1 60); do
-  S=$(gcloud sql instances describe $C --format="value(state)" 2>/dev/null)
-  [ "$S" = "RUNNABLE" ] && break; echo "   $C: ${S:-creating} ($i/60)"; sleep 20
+cstate() { gcloud sql instances describe $C --format="value(state)" 2>/dev/null; }
+# prints "<earliest> <latest>" time this instance can be restored to (UTC, to the second)
+window() { gcloud sql instances get-latest-recovery-time "$DEST_ID" --format=json 2>/dev/null | python3 -c "
+import sys,json
+try: d=json.load(sys.stdin)
+except Exception: d={}
+print((d.get('earliestRecoveryTime') or '-')[:19], (d.get('latestRecoveryTime') or '-')[:19])"; }
+pitr_ok() { gcloud sql instances describe "$DEST_ID" --format=json 2>/dev/null | python3 -c "
+import sys,json
+b=json.load(sys.stdin)['settings'].get('backupConfiguration',{})
+sys.exit(0 if b.get('enabled') and b.get('pointInTimeRecoveryEnabled') and str(b.get('transactionLogRetentionDays'))==sys.argv[1] else 1)" "$PITR_DAYS"; }
+
+if [ "$(cstate)" = RUNNABLE ]; then echo; echo "=== Task 4: $C is already there and ready ==="; else
+if [ -z "$(cstate)" ]; then
+echo; echo "=== Task 4: enable backups + point-in-time recovery ($PITR_DAYS days) ==="
+for i in 1 2 3 4 5; do
+  pitr_ok && break
+  gcloud sql instances patch "$DEST_ID" --backup-start-time=02:00 --enable-point-in-time-recovery \
+    --retained-transaction-log-days="$PITR_DAYS" --quiet
+  pitr_ok && break; echo "   not enabled yet - retry $i/5 in 30s"; sleep 30
 done
-# the clone must hold the tables WITHOUT the row inserted after the timestamp
-gcloud sql instances patch $C --authorized-networks="$EXT_IP/32" --quiet >/dev/null 2>&1
-gcloud sql users set-password postgres --instance=$C --password="$SQL_PW" --quiet >/dev/null 2>&1
-CIP=$(gcloud sql instances describe $C --format=json | python3 -c \
-  "import sys,json;print([i['ipAddress'] for i in json.load(sys.stdin)['ipAddresses'] if i['type']=='PRIMARY'][0])")
-fill_tables "$CIP"
-echo ">>> Task 4 DONE - click 'Check my progress' for 'Enable and test Point-in-Time Recovery' (do NOT delete postgres-orders-pitr)"
-done_ pitr_clone; fi
+pitr_ok || die "could not enable point-in-time recovery with $PITR_DAYS days (error above)"
+echo "   enabled. Checking the recovery window..."
+E=-; read -r E L <<<"$(window)"
+if [ "$E" = "-" ]; then
+  echo "   no recovery window yet - taking a backup now (3-6 min)"
+  gcloud sql backups create --instance="$DEST_ID" --quiet || echo "   (backup command reported an error above - an automatic backup may be running)"
+fi
+for i in $(seq 1 40); do
+  read -r E L <<<"$(window)"; [ "$E" != "-" ] && [[ "$(date -u +%Y-%m-%dT%H:%M:%S)" > "$E" ]] && break
+  echo "   waiting for the first backup to open the recovery window ($i/40)"; sleep 20
+done
+[ "$E" != "-" ] || die "the recovery window of $DEST_ID did not open - wait 3 minutes"
+echo "   can restore to any time after $E"
+
+# the migration sometimes creates the tables without their rows - compare with the VM and copy what is missing
+echo "   checking that the rows were migrated (VM -> Cloud SQL)..."
+cat > ~/vm_rows.sh <<VMEOF
+export PGPASSWORD='$SQL_PW'; cd /tmp
+for t in distribution_centers products users inventory_items order_items; do
+  S=\$(sudo -u postgres psql -d orders -tAc "select count(*) from public.\$t")
+  N=\$(psql -h $PUB_IP -U postgres -d orders -tAc "select count(*) from public.\$t")
+  echo "   \$t: VM \$S rows, Cloud SQL \$N rows"
+  if [ "\$N" = 0 ] && [ "\${S:-0}" -gt 0 ]; then
+    echo "      empty in Cloud SQL - copying the rows from the VM..."
+    sudo -u postgres pg_dump -d orders --data-only -t public.\$t > /tmp/rows.sql
+    psql -v ON_ERROR_STOP=1 --single-transaction -q -h $PUB_IP -U postgres -d orders -f /tmp/rows.sql >/dev/null
+    echo "      now \$(psql -h $PUB_IP -U postgres -d orders -tAc "select count(*) from public.\$t") rows"
+  fi
+done
+VMEOF
+on_vm ~/vm_rows.sh || echo "   (checking the rows reported an error above - continuing)"
+
+OK=0
+for try in 1 2 3; do
+  sleep 20
+  TIME_STAMP=$(date -u --rfc-3339=ns | sed -r 's/ /T/; s/\.([0-9]{3}).*/\.\1Z/')
+  echo "   try $try/3 - timestamp: $TIME_STAMP"; sleep 20
+  cat > ~/vm_insert.sh <<VMEOF
+PGPASSWORD='$SQL_PW' psql -v ON_ERROR_STOP=1 -h $PUB_IP -U postgres -d orders -c "INSERT INTO distribution_centers SELECT -80.1918,25.7617,'Miami FL',coalesce(max(id),10)+1 FROM distribution_centers;" -c "SELECT * FROM distribution_centers ORDER BY id DESC LIMIT 3;"
+VMEOF
+  on_vm ~/vm_insert.sh || die "could not add a row to orders.distribution_centers (error above)"
+  echo "   waiting until the change is saved in the transaction logs (up to 10 min)..."
+  for i in $(seq 1 30); do
+    read -r E L <<<"$(window)"; [ "$L" != "-" ] && [[ "$L" > "${TIME_STAMP:0:19}" ]] && break
+    echo "   latest restorable time: $L ($i/30)"; sleep 20
+  done
+  for i in 1 2 3; do
+    gcloud sql instances clone "$DEST_ID" $C --point-in-time "$TIME_STAMP" --async --quiet && { OK=1; break 2; }
+    [ -n "$(cstate)" ] && { OK=1; break 2; }
+    echo "   clone not accepted (reason above) - retry in 45s"; sleep 45
+  done
+done
+[ $OK = 1 ] || die "the clone $C was not accepted (reason above)"
+fi
+echo "   clone $C is being created (10-15 min)..."
+for i in $(seq 1 90); do
+  S=$(cstate); [ "$S" = RUNNABLE ] && break
+  [ "$S" = FAILED ] && break
+  echo "   $C: ${S:-creating} ($i/90)"; sleep 20
+done
+if [ "$(cstate)" != RUNNABLE ]; then
+  gcloud sql operations list --instance=$C --limit=3 --format="table(operationType,status,error.errors[0].message)"
+  die "$C is not ready (state: $(cstate))"
+fi
+fi
+echo ">>> Task 4 DONE - click 'Check my progress' for 'Enable and test point-in-time recovery' (do NOT delete postgres-orders-pitr)"
 echo; echo ">>> All tasks finished. Press Ctrl+C to get the prompt back."
 LABEOF
 echo "SCRIPT SAVED OK - now run: bash pgsql_lab.sh"
